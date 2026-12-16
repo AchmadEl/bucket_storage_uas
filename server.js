@@ -2,16 +2,14 @@ const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
+const { put, list, del } = require("@vercel/blob");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const USE_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+const BASE_STORAGE = path.join(__dirname, "storage");
 
-const BASE_STORAGE = process.env.VERCEL
-  ? path.join(os.tmpdir(), "cloud_buckets")
-  : path.join(__dirname, "storage");
-
-if (!fs.existsSync(BASE_STORAGE)) {
+if (!USE_BLOB && !fs.existsSync(BASE_STORAGE)) {
   fs.mkdirSync(BASE_STORAGE, { recursive: true });
 }
 
@@ -23,8 +21,7 @@ const ALLOWED_EXTENSIONS = [".pdf", ".docx", ".xlsx", ".jpg", ".jpeg"];
 function safeResolve(baseDir, targetPath = "") {
   const cleaned = String(targetPath || "").replace(/^[/\\]+/, "");
   const resolved = path.resolve(baseDir, cleaned);
-  const baseResolved = path.resolve(baseDir);
-  if (resolved !== baseResolved && !resolved.startsWith(baseResolved + path.sep)) {
+  if (!resolved.startsWith(path.resolve(baseDir))) {
     throw new Error("Akses direktori ditolak.");
   }
   return resolved;
@@ -54,7 +51,18 @@ function getDirectoryStats(dirPath) {
   return { objectCount, sizeBytes };
 }
 
-const storage = multer.diskStorage({
+async function listAllBlobs(prefix = "") {
+  const all = [];
+  let cursor;
+  do {
+    const res = await list({ prefix, cursor });
+    all.push(...res.blobs);
+    cursor = res.hasMore ? res.cursor : undefined;
+  } while (cursor);
+  return all;
+}
+
+const diskStorage = multer.diskStorage({
   destination: (req, file, cb) => {
     try {
       const bucketDir = safeResolve(BASE_STORAGE, req.params.bucket);
@@ -74,7 +82,7 @@ const storage = multer.diskStorage({
 });
 
 const upload = multer({
-  storage,
+  storage: USE_BLOB ? multer.memoryStorage() : diskStorage,
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (!ALLOWED_EXTENSIONS.includes(ext)) {
@@ -84,8 +92,47 @@ const upload = multer({
   }
 });
 
-app.get("/api/stats", (req, res) => {
+app.get("/api/stats", async (req, res) => {
   try {
+    if (USE_BLOB) {
+      const blobs = await listAllBlobs();
+      const bucketMap = new Map();
+      let totalObjects = 0;
+      let totalSizeBytes = 0;
+
+      for (const blob of blobs) {
+        const parts = blob.pathname.split("/");
+        const bucketName = parts[0];
+        if (!bucketName) continue;
+
+        if (!bucketMap.has(bucketName)) {
+          bucketMap.set(bucketName, {
+            name: bucketName,
+            objectCount: 0,
+            sizeBytes: 0,
+            createdAt: blob.uploadedAt
+          });
+        }
+
+        const isKeep = parts[parts.length - 1] === ".keep";
+        if (!isKeep && parts.length >= 2) {
+          const entry = bucketMap.get(bucketName);
+          entry.objectCount += 1;
+          entry.sizeBytes += blob.size;
+          totalObjects += 1;
+          totalSizeBytes += blob.size;
+        }
+      }
+
+      const buckets = Array.from(bucketMap.values());
+      return res.json({
+        totalBuckets: buckets.length,
+        totalObjects,
+        totalSizeBytes,
+        buckets
+      });
+    }
+
     const entries = fs.readdirSync(BASE_STORAGE, { withFileTypes: true });
     let totalObjects = 0;
     let totalSizeBytes = 0;
@@ -118,13 +165,26 @@ app.get("/api/stats", (req, res) => {
   }
 });
 
-app.post("/api/buckets", (req, res) => {
+app.post("/api/buckets", async (req, res) => {
   try {
     const rawName = String(req.body.name || "").trim().toLowerCase();
     if (!/^[a-z0-9-]{3,50}$/.test(rawName)) {
       return res.status(400).json({
         error: "Nama bucket hanya boleh huruf kecil, angka, dan tanda hubung (3 sampai 50 karakter)."
       });
+    }
+
+    if (USE_BLOB) {
+      const existing = await listAllBlobs(`${rawName}/`);
+      if (existing.length > 0) {
+        return res.status(409).json({ error: "Nama bucket sudah digunakan." });
+      }
+      await put(`${rawName}/.keep`, "keep", {
+        access: "public",
+        addRandomSuffix: false,
+        allowOverwrite: true
+      });
+      return res.status(201).json({ message: "Bucket berhasil dibuat.", name: rawName });
     }
 
     const bucketPath = safeResolve(BASE_STORAGE, rawName);
@@ -139,9 +199,20 @@ app.post("/api/buckets", (req, res) => {
   }
 });
 
-app.delete("/api/buckets/:bucket", (req, res) => {
+app.delete("/api/buckets/:bucket", async (req, res) => {
   try {
-    const bucketPath = safeResolve(BASE_STORAGE, req.params.bucket);
+    const bucketName = req.params.bucket;
+
+    if (USE_BLOB) {
+      const existing = await listAllBlobs(`${bucketName}/`);
+      if (existing.length === 0) {
+        return res.status(404).json({ error: "Bucket tidak ditemukan." });
+      }
+      await del(existing.map((b) => b.url));
+      return res.json({ message: "Bucket berhasil dihapus." });
+    }
+
+    const bucketPath = safeResolve(BASE_STORAGE, bucketName);
     if (!fs.existsSync(bucketPath)) {
       return res.status(404).json({ error: "Bucket tidak ditemukan." });
     }
@@ -152,14 +223,63 @@ app.delete("/api/buckets/:bucket", (req, res) => {
   }
 });
 
-app.get("/api/buckets/:bucket/items", (req, res) => {
+app.get("/api/buckets/:bucket/items", async (req, res) => {
   try {
-    const bucketPath = safeResolve(BASE_STORAGE, req.params.bucket);
+    const bucketName = req.params.bucket;
+    const currentFolder = String(req.query.folder || "").replace(/^\/+|\/+$/g, "");
+
+    if (USE_BLOB) {
+      const bucketBlobs = await listAllBlobs(`${bucketName}/`);
+      if (bucketBlobs.length === 0) {
+        return res.status(404).json({ error: "Bucket tidak ditemukan." });
+      }
+
+      const prefix = currentFolder ? `${bucketName}/${currentFolder}/` : `${bucketName}/`;
+      const folderMap = new Map();
+      const files = [];
+
+      for (const blob of bucketBlobs) {
+        if (!blob.pathname.startsWith(prefix)) continue;
+        const remainder = blob.pathname.slice(prefix.length);
+        if (!remainder) continue;
+
+        const segments = remainder.split("/");
+        if (segments.length === 1) {
+          if (segments[0] === ".keep") continue;
+          files.push({
+            name: segments[0],
+            path: currentFolder ? `${currentFolder}/${segments[0]}` : segments[0],
+            sizeBytes: blob.size,
+            extension: path.extname(segments[0]).toLowerCase().replace(".", "").toUpperCase(),
+            uploadedAt: blob.uploadedAt
+          });
+        } else {
+          const folderName = segments[0];
+          const folderRelPath = currentFolder ? `${currentFolder}/${folderName}` : folderName;
+          if (!folderMap.has(folderName)) {
+            folderMap.set(folderName, {
+              name: folderName,
+              path: folderRelPath,
+              objectCount: 0
+            });
+          }
+          if (segments[segments.length - 1] !== ".keep") {
+            folderMap.get(folderName).objectCount += 1;
+          }
+        }
+      }
+
+      return res.json({
+        folders: Array.from(folderMap.values()),
+        files
+      });
+    }
+
+    const bucketPath = safeResolve(BASE_STORAGE, bucketName);
     if (!fs.existsSync(bucketPath)) {
       return res.status(404).json({ error: "Bucket tidak ditemukan." });
     }
 
-    const currentFolder = String(req.query.folder || "");
     const targetPath = safeResolve(bucketPath, currentFolder);
     if (!fs.existsSync(targetPath)) {
       return res.status(404).json({ error: "Folder tidak ditemukan." });
@@ -198,10 +318,10 @@ app.get("/api/buckets/:bucket/items", (req, res) => {
   }
 });
 
-app.post("/api/buckets/:bucket/folders", (req, res) => {
+app.post("/api/buckets/:bucket/folders", async (req, res) => {
   try {
-    const bucketPath = safeResolve(BASE_STORAGE, req.params.bucket);
-    const parentFolder = String(req.body.parentFolder || "");
+    const bucketName = req.params.bucket;
+    const parentFolder = String(req.body.parentFolder || "").replace(/^\/+|\/+$/g, "");
     const folderName = String(req.body.folderName || "").trim();
 
     if (!/^[a-zA-Z0-9_\-\s]{1,60}$/.test(folderName)) {
@@ -210,6 +330,22 @@ app.post("/api/buckets/:bucket/folders", (req, res) => {
       });
     }
 
+    if (USE_BLOB) {
+      const relPath = parentFolder ? `${parentFolder}/${folderName}` : folderName;
+      const fullPrefix = `${bucketName}/${relPath}/`;
+      const existing = await listAllBlobs(fullPrefix);
+      if (existing.length > 0) {
+        return res.status(409).json({ error: "Folder sudah ada di lokasi ini." });
+      }
+      await put(`${fullPrefix}.keep`, "keep", {
+        access: "public",
+        addRandomSuffix: false,
+        allowOverwrite: true
+      });
+      return res.status(201).json({ message: "Folder berhasil dibuat." });
+    }
+
+    const bucketPath = safeResolve(BASE_STORAGE, bucketName);
     const parentPath = safeResolve(bucketPath, parentFolder);
     const newFolderPath = safeResolve(parentPath, folderName);
 
@@ -224,10 +360,26 @@ app.post("/api/buckets/:bucket/folders", (req, res) => {
   }
 });
 
-app.delete("/api/buckets/:bucket/folders", (req, res) => {
+app.delete("/api/buckets/:bucket/folders", async (req, res) => {
   try {
-    const bucketPath = safeResolve(BASE_STORAGE, req.params.bucket);
-    const targetFolder = safeResolve(bucketPath, req.body.folderPath || "");
+    const bucketName = req.params.bucket;
+    const folderPath = String(req.body.folderPath || "").replace(/^\/+|\/+$/g, "");
+
+    if (!folderPath) {
+      return res.status(400).json({ error: "Folder tidak valid." });
+    }
+
+    if (USE_BLOB) {
+      const existing = await listAllBlobs(`${bucketName}/${folderPath}/`);
+      if (existing.length === 0) {
+        return res.status(404).json({ error: "Folder tidak ditemukan." });
+      }
+      await del(existing.map((b) => b.url));
+      return res.json({ message: "Folder berhasil dihapus." });
+    }
+
+    const bucketPath = safeResolve(BASE_STORAGE, bucketName);
+    const targetFolder = safeResolve(bucketPath, folderPath);
     if (!fs.existsSync(targetFolder) || targetFolder === bucketPath) {
       return res.status(400).json({ error: "Folder tidak valid." });
     }
@@ -239,24 +391,68 @@ app.delete("/api/buckets/:bucket/folders", (req, res) => {
 });
 
 app.post("/api/buckets/:bucket/upload", (req, res) => {
-  upload.array("files", 20)(req, res, (err) => {
-    if (err) {
-      return res.status(400).json({ error: err.message });
+  upload.array("files", 20)(req, res, async (err) => {
+    try {
+      if (err) {
+        return res.status(400).json({ error: err.message });
+      }
+      if (!req.files || req.files.length === 0) {
+        return res.status(400).json({ error: "Belum ada file yang dipilih." });
+      }
+
+      if (USE_BLOB) {
+        const bucketName = req.params.bucket;
+        const folderClean = String(req.query.folder || "").replace(/^\/+|\/+$/g, "");
+        const uploadedNames = [];
+
+        for (const file of req.files) {
+          const sanitizedName = file.originalname.replace(/[^a-zA-Z0-9._\-\s]/g, "_");
+          const fullKey = folderClean
+            ? `${bucketName}/${folderClean}/${sanitizedName}`
+            : `${bucketName}/${sanitizedName}`;
+
+          await put(fullKey, file.buffer, {
+            access: "public",
+            addRandomSuffix: false,
+            allowOverwrite: true
+          });
+          uploadedNames.push(sanitizedName);
+        }
+
+        return res.status(201).json({
+          message: `${uploadedNames.length} file berhasil diunggah.`,
+          uploaded: uploadedNames
+        });
+      }
+
+      res.status(201).json({
+        message: `${req.files.length} file berhasil diunggah.`,
+        uploaded: req.files.map((f) => f.filename)
+      });
+    } catch (uploadErr) {
+      res.status(500).json({ error: uploadErr.message });
     }
-    if (!req.files || req.files.length === 0) {
-      return res.status(400).json({ error: "Belum ada file yang dipilih." });
-    }
-    res.status(201).json({
-      message: `${req.files.length} file berhasil diunggah.`,
-      uploaded: req.files.map((f) => f.filename)
-    });
   });
 });
 
-app.delete("/api/buckets/:bucket/files", (req, res) => {
+app.delete("/api/buckets/:bucket/files", async (req, res) => {
   try {
-    const bucketPath = safeResolve(BASE_STORAGE, req.params.bucket);
-    const targetFile = safeResolve(bucketPath, req.body.filePath || "");
+    const bucketName = req.params.bucket;
+    const filePath = String(req.body.filePath || "").replace(/^\/+|\/+$/g, "");
+
+    if (USE_BLOB) {
+      const fullKey = `${bucketName}/${filePath}`;
+      const existing = await listAllBlobs(fullKey);
+      const exact = existing.find((b) => b.pathname === fullKey);
+      if (!exact) {
+        return res.status(404).json({ error: "File tidak ditemukan." });
+      }
+      await del(exact.url);
+      return res.json({ message: "File berhasil dihapus." });
+    }
+
+    const bucketPath = safeResolve(BASE_STORAGE, bucketName);
+    const targetFile = safeResolve(bucketPath, filePath);
     if (!fs.existsSync(targetFile)) {
       return res.status(404).json({ error: "File tidak ditemukan." });
     }
@@ -267,10 +463,23 @@ app.delete("/api/buckets/:bucket/files", (req, res) => {
   }
 });
 
-app.get("/api/buckets/:bucket/download", (req, res) => {
+app.get("/api/buckets/:bucket/download", async (req, res) => {
   try {
-    const bucketPath = safeResolve(BASE_STORAGE, req.params.bucket);
-    const targetFile = safeResolve(bucketPath, req.query.filePath || "");
+    const bucketName = req.params.bucket;
+    const filePath = String(req.query.filePath || "").replace(/^\/+|\/+$/g, "");
+
+    if (USE_BLOB) {
+      const fullKey = `${bucketName}/${filePath}`;
+      const existing = await listAllBlobs(fullKey);
+      const exact = existing.find((b) => b.pathname === fullKey);
+      if (!exact) {
+        return res.status(404).json({ error: "File tidak ditemukan." });
+      }
+      return res.redirect(exact.url);
+    }
+
+    const bucketPath = safeResolve(BASE_STORAGE, bucketName);
+    const targetFile = safeResolve(bucketPath, filePath);
     if (!fs.existsSync(targetFile)) {
       return res.status(404).json({ error: "File tidak ditemukan." });
     }
@@ -280,11 +489,42 @@ app.get("/api/buckets/:bucket/download", (req, res) => {
   }
 });
 
-app.get("/api/search", (req, res) => {
+app.get("/api/search", async (req, res) => {
   try {
     const keyword = String(req.query.q || "").trim().toLowerCase();
     if (!keyword) {
       return res.json({ results: [] });
+    }
+
+    if (USE_BLOB) {
+      const blobs = await listAllBlobs();
+      const results = [];
+
+      for (const blob of blobs) {
+        const parts = blob.pathname.split("/");
+        if (parts.length < 2) continue;
+
+        const fileName = parts[parts.length - 1];
+        if (fileName === ".keep") continue;
+
+        if (fileName.toLowerCase().includes(keyword)) {
+          const bucketName = parts[0];
+          const relPath = parts.slice(1).join("/");
+          const folderName = parts.length > 2 ? parts.slice(1, -1).join("/") : "/";
+
+          results.push({
+            bucket: bucketName,
+            folder: folderName,
+            filePath: relPath,
+            name: fileName,
+            sizeBytes: blob.size,
+            extension: path.extname(fileName).toLowerCase().replace(".", "").toUpperCase(),
+            uploadedAt: blob.uploadedAt
+          });
+        }
+      }
+
+      return res.json({ results });
     }
 
     const results = [];
