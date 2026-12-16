@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EduCloud Object Storage - Manajemen Dokumen Kampus</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-box">CS</div>
+      <div>
+        <h1>EduCloud Bucket Storage</h1>
+        <p>Sistem Penyimpanan Dokumen Terpusat Institusi Pendidikan</p>
+      </div>
+    </div>
+    <div class="search-wrapper">
+      <input
+        type="text"
+        id="globalSearchInput"
+        placeholder="Cari nama dokumen di seluruh bucket..."
+        autocomplete="off"
+      />
+      <button id="clearSearchBtn" class="btn-secondary hidden">Reset</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-grid">
+      <div class="stat-card">
+        <span class="stat-label">Total Bucket Aktif</span>
+        <strong class="stat-value" id="statTotalBuckets">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Total Objek Tersimpan</span>
+        <strong class="stat-value" id="statTotalObjects">0 File</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Total Kapasitas Terpakai</span>
+        <strong class="stat-value" id="statTotalSize">0 B</strong>
+      </div>
+    </section>
+
+    <section id="searchSection" class="panel hidden">
+      <div class="panel-header">
+        <h2>Hasil Pencarian Dokumen (<span id="searchCount">0</span> ditemukan)</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Nama Dokumen</th>
+              <th>Lokasi Bucket</th>
+              <th>Folder</th>
+              <th>Format</th>
+              <th>Ukuran</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="searchResultsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="bucketsView" class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Daftar Bucket Storage</h2>
+          <p class="subtext">Kelola wadah penyimpanan terpisah berdasarkan kategori data kampus</p>
+        </div>
+        <form id="createBucketForm" class="inline-form">
+          <input
+            type="text"
+            id="newBucketName"
+            placeholder="Nama bucket baru (contoh: bucket-akademik)"
+            required
+          />
+          <button type="submit" class="btn-primary">+ Buat Bucket</button>
+        </form>
+      </div>
+      <div id="bucketGrid" class="bucket-grid"></div>
+    </section>
+
+    <section id="explorerView" class="panel hidden">
+      <div class="panel-header">
+        <div>
+          <div class="breadcrumb" id="breadcrumbBar"></div>
+          <p class="subtext">Kelola struktur folder dan unggah file dokumen akademik</p>
+        </div>
+        <div class="action-group">
+          <button id="backToBucketsBtn" class="btn-secondary">Kembali ke Daftar Bucket</button>
+        </div>
+      </div>
+
+      <div class="explorer-toolbar">
+        <form id="createFolderForm" class="inline-form">
+          <input
+            type="text"
+            id="newFolderName"
+            placeholder="Nama folder baru..."
+            required
+          />
+          <button type="submit" class="btn-secondary">+ Buat Folder</button>
+        </form>
+        <div class="upload-controls">
+          <input
+            type="file"
+            id="fileInput"
+            multiple
+            accept=".pdf,.docx,.xlsx,.jpg,.jpeg"
+            hidden
+          />
+          <button type="button" id="selectFileBtn" class="btn-primary">Unggah File</button>
+        </div>
+      </div>
+
+      <div id="dropZone" class="drop-zone">
+        <p><strong>Tarik dan lepas file ke area ini</strong> atau klik tombol <strong>Unggah File</strong> di atas</p>
+        <span>Format didukung: PDF, DOCX, XLSX, JPG</span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Nama Objek</th>
+              <th>Tipe</th>
+              <th>Ukuran / Isi</th>
+              <th>Terakhir Diubah</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="explorerTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
